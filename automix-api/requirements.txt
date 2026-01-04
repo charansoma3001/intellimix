@@ -1,0 +1,16 @@
+fastapi==0.104.1
+uvicorn[standard]==0.24.0
+pydantic-settings
+pydub
+librosa
+soundfile
+pyloudnorm
+essentia
+celery[redis]==5.3.4
+python-multipart
+boto3
+sqlalchemy
+psycopg2-binary
+python-dotenv
+pytest
+httpx
