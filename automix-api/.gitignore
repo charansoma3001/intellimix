@@ -17,6 +17,7 @@ ENV/
 
 # Environment
 .env
+.DS_Store*
 
 # Audio files
 *.wav

@@ -289,6 +289,58 @@ class AutomixEngine:
             'compatibility_score': 0.3
         }
     
+    def select_transition_mode(
+        self,
+        tempo1: float,
+        tempo2: float,
+        compatibility: dict,
+        track1_path: str = None,
+        track2_path: str = None
+    ) -> str:
+        """
+        Select the appropriate transition mode (Apple Music style).
+        
+        Modes:
+        - 'beatmatch': Bidirectional tempo ramping (Electronic, Pop, Hip-Hop)
+        - 'crossfade': Simple volume fade, no time-stretching (Rock, Jazz, Classical, tempo clash)
+        - 'gapless': 0ms gap (Live albums, same artist)
+        
+        Args:
+            tempo1: First track tempo in BPM
+            tempo2: Second track tempo in BPM
+            compatibility: Harmonic compatibility result from check_harmonic_compatibility
+            track1_path: Optional path to track 1 (for future artist/genre detection)
+            track2_path: Optional path to track 2 (for future artist/genre detection)
+            
+        Returns:
+            Transition mode: 'beatmatch', 'crossfade', or 'gapless'
+        """
+        tempo_diff = abs(tempo1 - tempo2)
+        
+        # Rule 1: Large tempo difference (>20 BPM) → Simple crossfade
+        # Time-stretching sounds unnatural at this range
+        if tempo_diff > 20.0:
+            logger.info(f"📊 Transition mode: SIMPLE CROSSFADE (tempo diff {tempo_diff:.1f} BPM > 20)")
+            return 'crossfade'
+        
+        # Rule 2: Severe key clash with low compatibility → Shorter crossfade
+        # Still use crossfade but we'll make it shorter
+        if not compatibility['compatible'] and compatibility['compatibility_score'] < 0.4:
+            logger.info(f"🎵 Transition mode: SIMPLE CROSSFADE (severe key clash: score {compatibility['compatibility_score']:.2f})")
+            return 'crossfade'
+        
+        # Rule 3: Very close tempos (<3 BPM) and same key → Could use gapless
+        # But for now, we'll still use beatmatch for consistency
+        # Future: Detect if tracks are from same album/artist
+        if tempo_diff < 3.0 and compatibility['compatible'] and compatibility['compatibility_score'] > 0.95:
+            logger.info(f"🎯 Transition mode: BEAT MATCH (near-identical tempo & key)")
+            return 'beatmatch'
+        
+        # Rule 4: Default to beat-matching for compatible tracks
+        # This is the "DJ mode" for Electronic, Pop, Hip-Hop
+        logger.info(f"🎧 Transition mode: BEAT MATCH (tempo diff {tempo_diff:.1f} BPM, key compatibility {compatibility['compatibility_score']:.2f})")
+        return 'beatmatch'
+    
     def detect_intro_outro(
         self, 
         audio: np.ndarray, 
@@ -341,25 +393,35 @@ class AutomixEngine:
         
         intro_end_frame = librosa.frames_to_samples(intro_end_idx, hop_length=hop_length)
         
-        # === OUTRO DETECTION ===
-        # Find where energy starts sustained decrease (song ending/fade)
-        # Search from 70% point onwards
-        search_start_idx = int(len(energy_smooth) * 0.70)
-        outro_threshold = max_energy * 0.4  # 40% of max energy
+        # === OUTRO DETECTION (FIXED) ===
+        # Search from 50% point onwards (was 70%) to allow for earlier mix points
+        search_start_idx = int(len(energy_smooth) * 0.50)
         
-        # Find where energy drops and stays low
-        outro_start_idx = len(energy_smooth) - 1  # Default to end
+        # Outro is defined as energy dropping below 40% of max
+        outro_threshold = max_energy * 0.4
         
+        # Default to end if no drop found
+        outro_start_idx = len(energy_smooth) - 1
+        
+        # Find where energy drops and STAYS low
         for i in range(search_start_idx, len(energy_smooth) - window_frames):
-            # Check if energy is low for sustained period
-            if np.mean(energy_smooth[i:i+window_frames]) < outro_threshold:
-                outro_start_idx = i
-                break
+            current_window_energy = np.mean(energy_smooth[i:i+window_frames])
+            
+            # Check if energy drops below threshold
+            if current_window_energy < outro_threshold:
+                # Double check: ensure it stays low for a longer period (e.g. 5 seconds)
+                # This prevents triggering on a short breakdown/bridge
+                long_window = int(5.0 * self.sample_rate / hop_length)
+                future_energy = np.mean(energy_smooth[i : min(i+long_window, len(energy_smooth))])
+                
+                if future_energy < outro_threshold:
+                    outro_start_idx = i
+                    break
         
         outro_start_frame = librosa.frames_to_samples(outro_start_idx, hop_length=hop_length)
         
-        # Ensure outro doesn't start before 70% of track
-        min_outro_start = int(len(audio) * 0.70)
+        # Ensure outro doesn't start before 50% of track (prevent false positives in first half)
+        min_outro_start = int(len(audio) * 0.50)
         outro_start_frame = max(outro_start_frame, min_outro_start)
         
         intro_duration = intro_end_frame / self.sample_rate
@@ -737,6 +799,11 @@ class AutomixEngine:
             if not compatibility['compatible']:
                 logger.warning("⚠️  Warning: Keys may clash - mix may sound dissonant")
             
+            # Select transition mode (Apple Music style)
+            transition_mode = self.select_transition_mode(
+                tempo1, tempo2, compatibility, track1_path, track2_path
+            )
+            
             # Normalize loudness to prevent volume jumps
             logger.info("Normalizing loudness to -14 LUFS (streaming standard)")
             audio1 = self.normalize_loudness(audio1, target_lufs=-14.0)
@@ -749,32 +816,35 @@ class AutomixEngine:
                     audio1, audio2, tempo1, tempo2
                 )
             
-            # Time-stretch strategy: Only match tempos during crossfade, not entire track
-            # This keeps track 2 at its original speed after the transition
-            if tempo_match and abs(tempo1 - tempo2) > 1.0:
-                logger.info(f"Tempo matching: Only crossfade section will be stretched, track 2 returns to original tempo after")
-                # We'll handle tempo matching in crossfade_audio, not here
-                # Store original tempo info for later use
-                tempo_match_needed = True
-                original_audio2 = audio2.copy()  # Keep original for after crossfade
-            else:
-                tempo_match_needed = False
-                original_audio2 = audio2
-            
-            # Find optimal mix points using structural analysis (using original tempos/beats)
+            # Find optimal mix points using structural analysis
             mix_point_1, mix_point_2 = self.find_mix_point(
                 beats1, beats2, len(audio1), len(audio2),
                 audio1=audio1, audio2=audio2, use_structure_analysis=True
             )
             
-            # Apply crossfade with smart tempo handling
-            mixed_audio = self.crossfade_audio_with_tempo(
-                audio1, original_audio2, 
-                mix_point_1, mix_point_2,
-                tempo1, tempo2,
-                use_eq_automation=True,
-                tempo_match=tempo_match_needed
-            )
+            # Apply mixing based on selected mode
+            if transition_mode == 'crossfade':
+                # Mode B: Simple crossfade (no tempo matching)
+                # Used when tempo diff >20 BPM or severe key clash
+                logger.info("Using simple crossfade (no time-stretching)")
+                mixed_audio = self.crossfade_audio(
+                    audio1, audio2, mix_point_1, mix_point_2, use_eq_automation=True
+                )
+            else:
+                # Mode A: Beat-matching with bidirectional tempo ramp
+                # Default for compatible tracks
+                tempo_match_needed = tempo_match and abs(tempo1 - tempo2) > 1.0
+                if tempo_match_needed:
+                    logger.info(f"Tempo matching: Only crossfade section will be stretched, track 2 returns to original tempo after")
+                
+                mixed_audio = self.crossfade_audio_with_tempo(
+                    audio1, audio2,
+                    mix_point_1, mix_point_2,
+                    tempo1, tempo2,
+                    use_eq_automation=True,
+                    tempo_match=tempo_match_needed
+                )
+            
             
             # Save output
             sf.write(output_path, mixed_audio, self.sample_rate)
@@ -882,114 +952,119 @@ class AutomixEngine:
         """
         Apply crossfade with bidirectional tempo matching (Apple Music style).
         
-        Strategy (matching Apple Music's approach):
-        - Track 1: Original tempo → gradually speeds up to tempo2 → fades out
-        - Track 2: Starts at tempo1 → gradually speeds up to tempo2 → continues at original tempo
-        - Both tracks ramp together creating a synchronized tempo handoff
-        
-        Timeline:
-        1. Track 1 plays at original tempo
-        2. Track 2 enters already tempo-matched to Track 1
-        3. BOTH tracks gradually ramp from tempo1 → tempo2 (10-15 seconds)
-        4. Track 1 fades out while Track 2 continues at tempo2
-        
-        Args:
-            audio1: First audio track
-            audio2: Second audio track
-            mix_point_1: Point in track 1 where crossfade starts
-            mix_point_2: Point in track 2 where crossfade starts
-            tempo1: Track 1 tempo in BPM
-            tempo2: Track 2 tempo in BPM
-            use_eq_automation: Apply frequency-selective crossfading
-            tempo_match: Whether to match tempos during crossfade
-            
-        Returns:
-            Mixed audio with bidirectional tempo ramping
+        Uses chunk-based time stretching to avoid phasing artifacts.
         """
         if not tempo_match or abs(tempo1 - tempo2) < 1.0:
-            # No tempo difference, use simple crossfade
             return self.crossfade_audio(audio1, audio2, mix_point_1, mix_point_2, use_eq_automation)
         
-        crossfade_frames = int(self.crossfade_duration * self.sample_rate)
-        transition_duration = 12.0  # Apple Music uses ~10-15 seconds for tempo transition
+        transition_duration = 12.0  # Apple Music uses ~10-15 seconds
         transition_frames = int(transition_duration * self.sample_rate)
         
-        # ===  SECTION 1: Track 1 before transition (original tempo) ===
+        # === SECTION 1: Track 1 Before ===
         track1_before = audio1[:mix_point_1]
         
-        # === SECTION 2: Tempo transition zone (both tracks ramp together) ===
-        # This is where the magic happens - both tracks change tempo simultaneously
+        # === SECTION 2: Dynamic Tempo Ramping (The Fix) ===
+        # We slice the transition into small chunks (e.g. 0.5s)
+        # For each chunk, we calculate the specific tempo needed and stretch just that piece.
+        # This prevents the phasing issues of blending two different-speed tracks.
         
-        track1_transition = audio1[mix_point_1:mix_point_1 + transition_frames]
-        track2_transition = audio2[mix_point_2:mix_point_2 + transition_frames]
+        chunk_duration = 0.5  # 500ms chunks for smooth updates
+        chunk_frames = int(chunk_duration * self.sample_rate)
+        num_chunks = int(np.ceil(transition_duration / chunk_duration))
         
-        # Calculate tempo ramp ratios
-        rate_slow_to_fast = tempo2 / tempo1  # For track 1 (speeds up)
-        rate_fast_to_slow = tempo1 / tempo2  # For track 2 (if needed, but starts already matched)
+        t1_parts = []
+        t2_parts = []
         
-        logger.info(f"Bidirectional tempo ramp: {tempo1:.1f} BPM → {tempo2:.1f} BPM over {transition_duration}s")
+        # Pointers to current position in original files
+        idx1 = mix_point_1
+        idx2 = mix_point_2
         
-        # Create tempo-ramped versions
-        # Track 1: gradually speed up from tempo1 to tempo2
-        track1_at_tempo2 = librosa.effects.time_stretch(track1_transition, rate=rate_slow_to_fast)
+        logger.info(f"Generating smooth tempo ramp: {tempo1:.1f} -> {tempo2:.1f} BPM ({num_chunks} chunks)")
         
-        # Track 2: start at tempo1, gradually return to tempo2
-        track2_at_tempo1 = librosa.effects.time_stretch(track2_transition, rate=rate_fast_to_slow)
+        for i in range(num_chunks):
+            # Calculate progress (0.0 to 1.0)
+            progress = i / num_chunks
+            
+            # Target tempo for this specific moment
+            # Both tracks move together from Tempo 1 to Tempo 2
+            current_target_tempo = tempo1 + (tempo2 - tempo1) * progress
+            
+            # Calculate librosa stretch rates
+            # rate = target_tempo / source_tempo
+            rate1 = current_target_tempo / tempo1
+            rate2 = current_target_tempo / tempo2
+            
+            # Calculate how much INPUT audio we need to generate 'chunk_frames' of OUTPUT
+            # librosa time_stretch output_len = input_len / rate
+            # therefore: input_len = output_len * rate
+            req_input_len1 = int(chunk_frames * rate1)
+            req_input_len2 = int(chunk_frames * rate2)
+            
+            # Extract input slices safely
+            slice1 = audio1[idx1 : idx1 + req_input_len1]
+            slice2 = audio2[idx2 : idx2 + req_input_len2]
+            
+            # Pad if we reached end of track
+            if len(slice1) < req_input_len1:
+                slice1 = np.pad(slice1, (0, req_input_len1 - len(slice1)))
+            if len(slice2) < req_input_len2:
+                slice2 = np.pad(slice2, (0, req_input_len2 - len(slice2)))
+            
+            # Apply time stretch to these specific slices
+            # We assume constant tempo within this small 0.5s chunk
+            s1 = librosa.effects.time_stretch(slice1, rate=rate1)
+            s2 = librosa.effects.time_stretch(slice2, rate=rate2)
+            
+            # Fix length to ensure exact alignment (stretching can vary by a few samples)
+            s1 = self._fix_length(s1, chunk_frames)
+            s2 = self._fix_length(s2, chunk_frames)
+            
+            t1_parts.append(s1)
+            t2_parts.append(s2)
+            
+            # Advance pointers
+            idx1 += req_input_len1
+            idx2 += req_input_len2
+            
+        # Concatenate the chunks to form the complete ramped transition
+        track1_ramped = np.concatenate(t1_parts)
+        track2_ramped = np.concatenate(t2_parts)
         
-        # Create smooth tempo ramp curves
-        # Both tracks move from their matched tempo to target tempo
-        min_len = min(len(track1_transition), len(track2_at_tempo1), len(track1_at_tempo2), len(track2_transition))
+        # === SECTION 3: Volume Crossfade ===
+        # Now we have two tracks of identical length that are perfectly tempo-synced
+        min_len = min(len(track1_ramped), len(track2_ramped))
+        track1_ramped = track1_ramped[:min_len]
+        track2_ramped = track2_ramped[:min_len]
         
-        # Tempo blend curve: 0 = original tempo, 1 = target tempo
-        tempo_curve = np.linspace(0.0, 1.0, min_len)
+        volume_fade_out = np.linspace(1.0, 0.0, min_len) ** 0.5
+        volume_fade_in = np.linspace(0.0, 1.0, min_len) ** 0.5
         
-        # Blend track 1: from original tempo → tempo2
-        track1_ramped = (
-            track1_transition[:min_len] * (1 - tempo_curve) +
-            track1_at_tempo2[:min_len] * tempo_curve
-        )
-        
-        # Blend track 2: from tempo1 → original tempo
-        track2_ramped = (
-            track2_at_tempo1[:min_len] * (1 - tempo_curve) +
-            track2_transition[:min_len] * tempo_curve
-        )
-        
-        # === SECTION 3: Volume crossfade during tempo transition ===
-        # Apple Music fades volume while ramping tempo
-        # Track 1 fades out over the transition
-        # Track 2 fades in over the transition
-        
-        volume_fade_out = (np.linspace(1.0, 0.0, min_len) ** 0.5)
-        volume_fade_in = (np.linspace(0.0, 1.0, min_len) ** 0.5)
-        
-        # Apply volume fades and combine
         if use_eq_automation:
-            # Use EQ-aware crossfade
             transition_mixed = self.apply_eq_crossfade(
                 track1_ramped, track2_ramped,
                 volume_fade_out, volume_fade_in
             )
         else:
-            # Simple volume crossfade
-            transition_mixed = (
-                track1_ramped * volume_fade_out +
-                track2_ramped * volume_fade_in
-            )
+            transition_mixed = (track1_ramped * volume_fade_out) + (track2_ramped * volume_fade_in)
+            
+        # === SECTION 4: Track 2 After ===
+        # Continue from where the loop left off
+        track2_after = audio2[idx2:]
         
-        # === SECTION 4: Track 2 after transition (original tempo) ===
-        track2_after = audio2[mix_point_2 + transition_frames:]
-        
-        # === COMBINE ALL SECTIONS ===
         result = np.concatenate([
-            track1_before,      # Track 1 at original tempo
-            transition_mixed,    # Both tracks ramping together with crossfade
-            track2_after        # Track 2 at original tempo
+            track1_before,
+            transition_mixed,
+            track2_after
         ])
         
-        logger.info(f"Bidirectional tempo crossfade complete: {len(result)/self.sample_rate:.2f}s total")
-        logger.info(f"  - Track 1 solo: {len(track1_before)/self.sample_rate:.1f}s at {tempo1:.1f} BPM")
-        logger.info(f"  - Tempo transition: {min_len/self.sample_rate:.1f}s ({tempo1:.1f} → {tempo2:.1f} BPM)")
-        logger.info(f"  - Track 2 solo: {len(track2_after)/self.sample_rate:.1f}s at {tempo2:.1f} BPM")
+        logger.info(f"Bidirectional ramp complete. Consumed {idx1 - mix_point_1} frames of Track 1 and {idx2 - mix_point_2} frames of Track 2.")
         
         return result
+    
+    def _fix_length(self, audio: np.ndarray, target_len: int) -> np.ndarray:
+        """Helper to pad or trim audio to exact length"""
+        if len(audio) < target_len:
+            return np.pad(audio, (0, target_len - len(audio)))
+        elif len(audio) > target_len:
+            return audio[:target_len]
+        return audio
